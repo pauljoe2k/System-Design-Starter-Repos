@@ -1,241 +1,65 @@
-# Incident Retrieval Schema Repair — LU 2.11 Assignment
+# Incident Retrieval Schema Repair — LU 2.11
 
-## What This Is
-
-The platform is shipping its first AI feature: surface the **three most similar past incidents** when a responder opens a new one. A colleague drafted the **retrieval schema** — the `incident_chunks` table that holds embedded incident text for vector similarity search — in `migrations/001_retrieval_schema.sql`. It has **intentional errors**: the embedding is stored as plain `TEXT` instead of a `vector`, the foreign key is the wrong type with no `ON DELETE`, the filter-metadata columns are missing, there are no indexes, and a rejected shape (a single embedding column on `incidents`) made it in.
-
-Your job: **fix the retrieval schema so it correctly implements the retrieval spec** in the assignment question. The spec is the source of truth.
-
-When you're done, all **20 pgTAP tests** must pass.
+This repository contains the repaired PostgreSQL + `pgvector` retrieval schema for the incident-management platform's **"similar past incidents"** AI feature. Authoritative incident records live in `incidents`, while derived chunked text, 1,536-dimension embeddings, and hybrid-retrieval filter metadata live in `incident_chunks`.
 
 ---
 
-## Prerequisites
+## Retrieval-Model Decisions
 
-| Tool | Why | Check |
-|------|-----|-------|
-| PostgreSQL (v14+) | Runs the test database | `psql --version` |
-| **pgvector** | Provides the `vector` type and HNSW index | `SELECT '[1,2,3]'::vector;` |
-| pgTAP | Test framework for schema validation | `pg_prove --version` |
-| pg_prove | pgTAP test runner | comes with pgTAP |
-| Node.js + npm | Runs the helper scripts | `node --version` |
+### Decision 1: Native `vector(1536)` Storage and HNSW Cosine ANN Index
+Spec said: Each incident's text is split into chunks embedded into a 1,536-dimension vector using the `pgvector` extension, and the "similar incidents on every incident open" retrieval query requires an HNSW ANN index (`idx_incident_chunks_embedding`) using `vector_cosine_ops`.
+Schema decided: Enabled `CREATE EXTENSION IF NOT EXISTS vector;` at the top of `migrations/001_retrieval_schema.sql`, changed `incident_chunks.embedding` from `TEXT` to `vector(1536) NOT NULL`, and created `idx_incident_chunks_embedding` using `hnsw (embedding vector_cosine_ops)`.
+Reason: Storing embeddings as `TEXT` (or `JSON` / `float8[]`) cannot enforce the 1,536-dimension invariant at write time, cannot use pgvector's `<=>` cosine-distance operator, and cannot be backed by an ANN index — forcing full-table scans and string parsing on every incident open. Using `vector(1536) NOT NULL` guarantees every chunk stores a valid, fixed-dimension vector, and HNSW with `vector_cosine_ops` provides low-latency approximate nearest-neighbour search on live streaming inserts without requiring an offline index rebuild.
 
-### Easiest setup — Docker (Postgres + pgvector preinstalled)
+### Decision 2: `BIGINT` Foreign Key with `ON DELETE CASCADE` and B-Tree Lookup Index
+Spec said: `incident_chunks` is derived data whose authoritative records live in `incidents` (`id BIGSERIAL PRIMARY KEY`), a chunk has no meaning without its parent incident, and `incident_id` requires a plain B-tree index (`idx_incident_chunks_incident_id`) for re-embedding and cascade lookups.
+Schema decided: Changed `incident_chunks.id` from `SERIAL` to `BIGSERIAL PRIMARY KEY`, changed `incident_chunks.incident_id` from nullable `INTEGER` to `BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE`, and added `CREATE INDEX idx_incident_chunks_incident_id ON incident_chunks (incident_id);`.
+Reason: The FK type must match `incidents.id` (`BIGINT`) to avoid 32-bit overflow and type mismatches, especially since `incident_chunks` holds multiple rows per incident. `NOT NULL` prevents orphaned chunks from being inserted, and `ON DELETE CASCADE` ensures deleting an authoritative incident automatically removes its derived chunks so deleted incidents can never leak into AI-grounded summaries. The B-tree index on `incident_id` avoids a sequential scan of `incident_chunks` during cascade deletes and when deleting/replacing chunks during re-embedding.
 
+### Decision 3: Denormalised `team_id` and `severity` Filter Metadata on `incident_chunks`
+Spec said: Chunks must be searched by vector similarity combined with relational filters (hybrid retrieval), requiring `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` on `incident_chunks`, alongside `chunk_text TEXT NOT NULL` and `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`.
+Schema decided: Added `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` directly to `incident_chunks` as denormalised filter-metadata columns, enforced `NOT NULL` on `chunk_text`, and changed `created_at` from `TIMESTAMP` to `TIMESTAMPTZ NOT NULL DEFAULT now()`.
+Reason: Hybrid retrieval filters candidate vectors by team and severity on every incident open. Co-locating `team_id` and `severity` on `incident_chunks` lets PostgreSQL apply relational predicates directly against the retrieval table without joining back to `incidents` for every candidate chunk during similarity search. Because `incident_chunks` is derived data that is synced or rebuilt from the authoritative `incidents` table, this access-pattern-driven denormalisation trades a small, manageable sync responsibility for faster hybrid queries. Using `TIMESTAMPTZ NOT NULL DEFAULT now()` also ensures consistent, timezone-aware audit timestamps across regions.
+
+---
+
+## Rejected Shape
+
+### Shape: Single `incidents.embedding TEXT` Column on the Authoritative Table
+What it was: `ALTER TABLE incidents ADD COLUMN embedding TEXT;` — a single nullable `TEXT` embedding column bolted directly onto `incidents`, forcing a 1:1 mapping of one embedding vector per incident.
+Why rejected: It couples derived AI retrieval state directly into the authoritative transactional table, stores the vector as untyped `TEXT` (breaking native vector operations and ANN indexing), and enforces one vector per incident instead of the required one-to-many `incidents` → `incident_chunks` chunked retrieval model.
+What would break: **Chunking and retrieval granularity break down on long, multi-paragraph incidents.**
+1. **Context-window truncation:** Long incident descriptions (symptoms, logs, timeline updates, root cause, and resolution notes) exceed embedding model token limits, silently truncating the tail of the incident — often where the actual resolution lives.
+2. **Semantic dilution (loss of recall):** Even when an incident fits inside the token limit, compressing multiple distinct topics (e.g., an alert symptom, cascading timeouts, and a specific database fix) into a single averaged 1,536-dimension vector blurs its semantic signal. A responder's focused symptom query will have poor cosine similarity against that blurred whole-incident vector, causing relevant past incidents to drop out of the top-3 results.
+3. **Coarse grounding:** Without chunk-level rows (`incident_chunks.chunk_text`), the retrieval layer cannot return the specific matching passage to ground the assistant's summary, forcing the entire raw incident body into the LLM context window.
+
+---
+
+## Verification & Setup
+
+### Prerequisites
+- PostgreSQL (v14+) with `pgvector` (≥ 0.5.0 for HNSW) and `pgTAP` (`pg_prove`)
+- Node.js + npm
+
+### Quick Start with Docker
 ```bash
 docker run --name incident-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d pgvector/pgvector:pg16
 ```
 
-### Installing pgvector manually
-
-**macOS (Homebrew):**
-```bash
-brew install pgvector
-```
-
-**Ubuntu / Debian:**
-```bash
-sudo apt-get install postgresql-16-pgvector   # match your postgres version
-```
-
-### Installing pgTAP
-
-**macOS:** `brew install pgtap` · **Ubuntu:** `sudo apt-get install postgresql-16-pgtap`
-
-Both extensions are enabled automatically by `npm run db:reset` (it runs `CREATE EXTENSION IF NOT EXISTS vector;` and `CREATE EXTENSION IF NOT EXISTS pgtap;`).
-
----
-
-## Setup
-
-### Step 1: Clone or fork the repo
-
-```bash
-git clone <repo-url>
-cd incident-retrieval-repair
-```
-
-### Step 2: Make sure PostgreSQL (with pgvector) is running
-
-```bash
-# Docker
-docker start incident-pg
-# or local service: brew services start postgresql / sudo service postgresql start
-```
-
-### Step 3: Create the test database and apply the schema
-
+### Reset Database and Run Tests
 ```bash
 npm run db:reset
-```
-
-This drops `incident_retrieval_test`, recreates it, enables the `vector` and `pgtap` extensions, and applies `migrations/001_retrieval_schema.sql`.
-
-> ⚠️ "role does not exist" → add `-U postgres` to each `psql` command in the `db:reset` script in `package.json`.
-
-### Step 4: Run the tests
-
-```bash
 npm test
 ```
 
-The first run **fails most tests** — the schema is broken. Fix it until all 20 pass.
-
----
-
-## What the Tests Check
-
-| Category | Tests | What they check |
-|----------|-------|-----------------|
-| Table existence | 2 | `incidents` and `incident_chunks` exist |
-| Column types | 7 | `id`/`incident_id`/`team_id` are BIGINT, `embedding` is `vector(1536)` (not TEXT), `created_at` is TIMESTAMPTZ |
-| NOT NULL | 6 | `incident_id`, `chunk_text`, `embedding`, `team_id`, `severity`, `created_at` are required |
-| Foreign key | 1 | `incident_chunks.incident_id` references `incidents.id` |
-| Indexes | 2 | HNSW ANN index on `embedding`; B-tree index on `incident_id` |
-| Rejected shape | 1 | `incidents.embedding` column is gone |
-| ON DELETE CASCADE | 1 | deleting an incident removes its chunks |
-
----
-
-## The File to Fix
-
-**Only edit this file:**
-
-```
-migrations/001_retrieval_schema.sql
-```
-
-Every broken line has a `-- wrong:` or `-- MISSING:` comment. Read each one.
-
----
-
-## Hints
-
-Work top to bottom.
-
-**Hint 1 — Enable pgvector first.**
-Add `CREATE EXTENSION IF NOT EXISTS vector;` at the very top. Without it, `vector(1536)` will error with `type "vector" does not exist`.
-
-**Hint 2 — The embedding is a vector, not text.**
-`embedding TEXT` → `embedding vector(1536) NOT NULL`. A stringified vector cannot be indexed or compared with the `<=>` cosine-distance operator. The whole point of retrieval storage is the native vector type.
-
-**Hint 3 — The FK type and ON DELETE.**
-`incidents.id` is `BIGSERIAL` (a `bigint`), so the FK must be `BIGINT`, not `INTEGER`. A chunk has no meaning without its incident, so the behaviour is `ON DELETE CASCADE`:
-`incident_id BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE`.
-
-**Hint 4 — Add the filter metadata.**
-Hybrid retrieval filters by team and severity alongside the similarity ranking. Add `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` to `incident_chunks`. These are denormalised copies — a deliberate, access-pattern-driven choice (LU16).
-
-**Hint 5 — Timestamps.**
-`created_at` should be `TIMESTAMPTZ NOT NULL DEFAULT now()`.
-
-**Hint 6 — Remove the rejected shape.**
-Delete the `ALTER TABLE incidents ADD COLUMN embedding TEXT;` line. One embedding per incident cannot represent a long, multi-paragraph description — you need multiple chunks per incident, each its own vector. That is exactly why `incident_chunks` exists (one-to-many from `incidents`).
-
-**Hint 7 — Add both indexes.**
-```sql
-CREATE INDEX idx_incident_chunks_embedding
-  ON incident_chunks USING hnsw (embedding vector_cosine_ops);
-CREATE INDEX idx_incident_chunks_incident_id
-  ON incident_chunks (incident_id);
-```
-
----
-
-## Workflow
-
-```bash
-# 1. Edit the schema
-nano migrations/001_retrieval_schema.sql
-
-# 2. Re-apply from scratch
-npm run db:reset
-
-# 3. Run the tests
-npm test
-
-# 4. Repeat until all 20 pass
-```
-
----
-
-## Common Errors
-
-**`ERROR: type "vector" does not exist`**
-→ Add `CREATE EXTENSION IF NOT EXISTS vector;` at the top of the SQL file (and make sure pgvector is installed — use the Docker image if unsure).
-
-**`ERROR: access method "hnsw" does not exist`**
-→ Your pgvector version is too old (HNSW needs pgvector ≥ 0.5.0). Update pgvector, or use `ivfflat` only if your environment requires it — but the tests expect the index named `idx_incident_chunks_embedding` to exist.
-
-**`ERROR: foreign key constraint ... cannot be implemented` / type mismatch**
-→ The FK column type must match the referenced PK type. `incidents.id` is `bigint`, so `incident_id` must be `BIGINT`, not `INTEGER`.
-
-**`ERROR: column "embedding" of relation "incidents" does not exist`** (in tests)
-→ Good — that means you removed the rejected shape. The `hasnt_column` test wants it gone.
-
-**`pg_prove: command not found`** → pgTAP isn't installed or on PATH. See prerequisites.
-
-**`psql: error: connection to server failed`** → PostgreSQL isn't running.
-
----
-
-## Submission
-
-Once all 20 tests pass:
-
-1. Commit to a branch called `retrieval-schema-repair`:
-```bash
-git checkout -b retrieval-schema-repair
-git add migrations/001_retrieval_schema.sql README.md
-git commit -m "fix: repair the incident retrieval schema to match the spec"
-```
-
-2. Update this `README.md` with exactly **3 retrieval-model decisions** and **1 rejected shape**:
-
-```markdown
-## Retrieval-Model Decisions
-
-### Decision 1: [Embedding storage decision]
-Spec said: ...
-Schema decided: ...
-Reason: ...
-
-### Decision 2: [ON DELETE decision]
-Spec said: ...
-Schema decided: ...
-Reason: ...
-
-### Decision 3: [Filter-metadata / denormalisation decision]
-Spec said: ...
-Schema decided: ...
-Reason: ...
-
-## Rejected Shape
-
-### Shape: [name what you removed or rejected]
-What it was: ...
-Why rejected: ...
-What would break: ...
-```
-
-3. Push and open a PR:
-```bash
-git push origin retrieval-schema-repair
-```
-
-4. Paste your `npm test` output (all 20 passing) into the PR description.
-
----
-
-## What You May Not Do
-
-- Change the retrieval spec (it is the source of truth)
-- Add columns not in the spec
-- Store the embedding as `TEXT`, `JSON`, or `float8[]` — it must be `vector(1536)`
-- Skip `ON DELETE` on the FK — it must be explicit `ON DELETE CASCADE`
-- Use `SERIAL`/`INTEGER` for the PK or FK
-- Leave the `incidents.embedding` rejected column in place
-- Skip either required index
+All 20 pgTAP assertions in `tests/schema.test.sql` verify:
+- Table existence (`incidents`, `incident_chunks`)
+- Column types (`BIGINT`, `TEXT`, `vector(1536)`, `TIMESTAMPTZ`)
+- `NOT NULL` constraints on all required `incident_chunks` columns
+- Foreign key `incident_chunks.incident_id` → `incidents.id`
+- Required indexes (`idx_incident_chunks_embedding` HNSW and `idx_incident_chunks_incident_id` B-tree)
+- Removal of the rejected `incidents.embedding` column
+- `ON DELETE CASCADE` behaviour when deleting an incident
 
 ---
 
@@ -244,9 +68,9 @@ git push origin retrieval-schema-repair
 ```
 incident-retrieval-repair/
 ├── migrations/
-│   └── 001_retrieval_schema.sql   ← the broken schema — only file you edit
+│   └── 001_retrieval_schema.sql   ← repaired retrieval schema
 ├── tests/
-│   └── schema.test.sql            ← 20 pgTAP tests — do not edit
-├── README.md                      ← this file — update with your decisions
-└── package.json                   ← npm scripts — do not edit
+│   └── schema.test.sql            ← 20 pgTAP schema tests
+├── README.md                      ← retrieval-model decisions & rejected shape
+└── package.json                   ← db:reset and test scripts
 ```
